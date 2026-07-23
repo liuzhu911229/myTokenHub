@@ -370,6 +370,10 @@ func (a AnthropicAdapter) Chat(ctx context.Context, provider Provider, providerM
 }
 
 func (a AnthropicAdapter) ChatStream(ctx context.Context, provider Provider, providerModel string, req ChatCompletionRequest, w io.Writer) (Usage, error) {
+	// TODO: Implement true streaming via Anthropic's Messages API with "stream": true.
+	// The current implementation calls the blocking Chat() method and then splits
+	// the full response into smaller chunks to simulate progressive delivery. Users
+	// still wait for the full response before seeing any tokens appear.
 	resp, usage, err := a.Chat(ctx, provider, providerModel, req)
 	if err != nil {
 		return Usage{}, err
@@ -378,18 +382,39 @@ func (a AnthropicAdapter) ChatStream(ctx context.Context, provider Provider, pro
 	if asMap, ok := resp.(map[string]any); ok {
 		text = choiceText(asMap)
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"id":      NewID("chatcmpl"),
-		"object":  "chat.completion.chunk",
-		"created": time.Now().Unix(),
-		"model":   req.Model,
-		"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": text}, "finish_reason": nil}},
-	})
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+
+	// Emit the response as multiple smaller SSE chunks for a progressively-
+	// delivered user experience, even though the full response was buffered.
+	chunks := splitContent(text, 48)
+	id := NewID("chatcmpl")
+	created := time.Now().Unix()
+	for i, chunk := range chunks {
+		isLast := i == len(chunks)-1
+		var finishReason any
+		if isLast {
+			finishReason = "stop"
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   req.Model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         map[string]any{"content": chunk},
+					"finish_reason": finishReason,
+				},
+			},
+		})
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return Usage{}, err
+		}
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return Usage{}, err
 	}
-	_, err = io.WriteString(w, "data: [DONE]\n\n")
-	return usage, err
+	return usage, nil
 }
 
 func (a AnthropicAdapter) Responses(ctx context.Context, provider Provider, providerModel string, req ResponsesRequest) (any, Usage, error) {
@@ -465,6 +490,11 @@ func (a GeminiAdapter) Chat(ctx context.Context, provider Provider, providerMode
 }
 
 func (a GeminiAdapter) ChatStream(ctx context.Context, provider Provider, providerModel string, req ChatCompletionRequest, w io.Writer) (Usage, error) {
+	// TODO: Implement true streaming via Gemini's streamGenerateContent endpoint instead
+	// of the blocking generateContent endpoint. The current implementation calls the
+	// blocking Chat() method and then splits the full response into smaller chunks to
+	// simulate progressive delivery. Users still wait for the full response before
+	// seeing any tokens appear.
 	resp, usage, err := a.Chat(ctx, provider, providerModel, req)
 	if err != nil {
 		return Usage{}, err
@@ -473,18 +503,39 @@ func (a GeminiAdapter) ChatStream(ctx context.Context, provider Provider, provid
 	if asMap, ok := resp.(map[string]any); ok {
 		text = choiceText(asMap)
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"id":      NewID("chatcmpl"),
-		"object":  "chat.completion.chunk",
-		"created": time.Now().Unix(),
-		"model":   req.Model,
-		"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": text}, "finish_reason": nil}},
-	})
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+
+	// Emit the response as multiple smaller SSE chunks for a progressively-
+	// delivered user experience, even though the full response was buffered.
+	chunks := splitContent(text, 48)
+	id := NewID("chatcmpl")
+	created := time.Now().Unix()
+	for i, chunk := range chunks {
+		isLast := i == len(chunks)-1
+		var finishReason any
+		if isLast {
+			finishReason = "stop"
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   req.Model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         map[string]any{"content": chunk},
+					"finish_reason": finishReason,
+				},
+			},
+		})
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			return Usage{}, err
+		}
+	}
+	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return Usage{}, err
 	}
-	_, err = io.WriteString(w, "data: [DONE]\n\n")
-	return usage, err
+	return usage, nil
 }
 
 func (a GeminiAdapter) Responses(ctx context.Context, provider Provider, providerModel string, req ResponsesRequest) (any, Usage, error) {
@@ -1078,6 +1129,35 @@ func deterministicEmbedding(text string, dims int) []float64 {
 		vector[idx] = math.Round((vector[idx]/norm)*1_000_000) / 1_000_000
 	}
 	return vector
+}
+
+// splitContent splits text into chunks of approximately maxRunes runes each,
+// preferring to break at word boundaries (spaces) for a natural progressive display.
+func splitContent(text string, maxRunes int) []string {
+	if text == "" || maxRunes <= 0 {
+		return nil
+	}
+	runes := []rune(text)
+	var chunks []string
+	start := 0
+	for start < len(runes) {
+		end := start + maxRunes
+		if end >= len(runes) {
+			chunks = append(chunks, string(runes[start:]))
+			break
+		}
+		// Search backward from end for a word boundary (within 15 runes).
+		boundary := end
+		for j := end; j > start && j > end-15; j-- {
+			if runes[j] == ' ' || runes[j] == '\n' || runes[j] == '\t' {
+				boundary = j + 1
+				break
+			}
+		}
+		chunks = append(chunks, string(runes[start:boundary]))
+		start = boundary
+	}
+	return chunks
 }
 
 func joinURL(base string, endpoint string) string {
