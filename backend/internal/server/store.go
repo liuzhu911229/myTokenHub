@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
@@ -220,7 +221,7 @@ type Store interface {
 
 type GormStore struct {
 	db               *gorm.DB
-	mu               *sync.Mutex
+	mu               *sync.RWMutex
 	leaseHeartbeats  *sync.Map
 	secretKey        string
 	failureThreshold int
@@ -233,10 +234,11 @@ type GormStore struct {
 }
 
 type leaseHeartbeat struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	stop   chan struct{}
-	done   chan struct{}
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	stop    chan struct{}
+	done    chan struct{}
+	stopped atomic.Bool
 }
 
 // MemoryStore is kept as a compatibility alias for existing tests and callers.
@@ -470,7 +472,7 @@ func NewStoreWithDialect(databaseURL string, config Config) (*GormStore, error) 
 
 	return &GormStore{
 		db:               db,
-		mu:               &sync.Mutex{},
+		mu:               &sync.RWMutex{},
 		leaseHeartbeats:  &sync.Map{},
 		secretKey:        config.SecretKey,
 		failureThreshold: defaultInt(config.ResourceFailureThreshold, 3),
@@ -670,9 +672,31 @@ func stopLeaseHeartbeat(heartbeat *leaseHeartbeat) error {
 	if heartbeat == nil {
 		return nil
 	}
+	if !heartbeat.stopped.CompareAndSwap(false, true) {
+		// Already stopped by another goroutine — don't close the channel twice.
+		// Bound the wait so a concurrent stopper does not hang if the heartbeat
+		// goroutine is stuck on a non-cancellable operation.
+		select {
+		case <-heartbeat.done:
+		case <-time.After(5 * time.Second):
+			log.Printf("[tokenhub] WARNING: lease heartbeat did not stop within 5s (concurrent stop), abandoning wait")
+		}
+		cause := context.Cause(heartbeat.ctx)
+		if errors.Is(cause, ErrCoordinationLeaseLost) {
+			return ErrCoordinationLeaseLost
+		}
+		return nil
+	}
 	close(heartbeat.stop)
 	heartbeat.cancel(context.Canceled)
-	<-heartbeat.done
+	// Wait for the heartbeat goroutine to exit, with a timeout to prevent
+	// a permanent hang when the goroutine is stuck on a non-cancellable
+	// database operation (e.g., TCP-level stall that ignores context).
+	select {
+	case <-heartbeat.done:
+	case <-time.After(5 * time.Second):
+		log.Printf("[tokenhub] WARNING: lease heartbeat did not stop within 5s, abandoning wait")
+	}
 	cause := context.Cause(heartbeat.ctx)
 	if errors.Is(cause, ErrCoordinationLeaseLost) {
 		return ErrCoordinationLeaseLost
@@ -796,6 +820,9 @@ func (s *GormStore) withClusterLease(ctx context.Context, name string, fn func(c
 	leaseErr := stopLeaseHeartbeat(heartbeat)
 	_ = s.db.Delete(&ClusterLease{}, "name = ? AND owner_id = ?", name, ownerID).Error
 	if leaseErr != nil {
+		if fnErr != nil {
+			return fmt.Errorf("lease lost during operation: %w (original error: %w)", leaseErr, fnErr)
+		}
 		return leaseErr
 	}
 	return fnErr
@@ -874,7 +901,9 @@ func (s *GormStore) CreateProject(project Project) Project {
 
 func (s *GormStore) ListProjects() []Project {
 	var items []Project
-	_ = s.db.Order("created_at asc").Find(&items).Error
+	if err := s.db.Order("created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListProjects failed: %v", err)
+	}
 	return items
 }
 
@@ -985,7 +1014,9 @@ func (s *GormStore) generateAPIKeySecret() string {
 
 func (s *GormStore) apiKeyGenerationConfig() (string, int) {
 	var settings []AdminResource
-	_ = s.db.Where("kind = ? AND status = ?", "settings", StatusActive).Order("created_at asc").Find(&settings).Error
+	if err := s.db.Where("kind = ? AND status = ?", "settings", StatusActive).Order("created_at asc").Find(&settings).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: apiKeyGenerationConfig failed to load settings: %v", err)
+	}
 	var fields map[string]any
 	for _, item := range settings {
 		if item.ID == "cfg_gateway" {
@@ -1008,13 +1039,17 @@ func (s *GormStore) apiKeyGenerationConfig() (string, int) {
 
 func (s *GormStore) ListProjectKeys(projectID string) []APIKey {
 	var items []APIKey
-	_ = s.db.Where("project_id = ?", projectID).Order("created_at asc").Find(&items).Error
+	if err := s.db.Where("project_id = ?", projectID).Order("created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListProjectKeys failed: %v", err)
+	}
 	return publicKeys(items)
 }
 
 func (s *GormStore) ListAPIKeys() []APIKey {
 	var items []APIKey
-	_ = s.db.Order("created_at asc").Find(&items).Error
+	if err := s.db.Order("created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListAPIKeys failed: %v", err)
+	}
 	return publicKeys(items)
 }
 
@@ -1121,8 +1156,8 @@ func (s *GormStore) DeleteAPIKey(id string) error {
 }
 
 func (s *GormStore) ValidateAPIKey(rawSecret string, clientIP string) (Project, APIKey, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	var key APIKey
 	if err := s.db.First(&key, "key_hash = ?", HashSecret(rawSecret)).Error; err != nil {
@@ -1174,14 +1209,22 @@ func (s *GormStore) AddProvider(provider Provider) Provider {
 			provider.BaseURL = openAICodexBaseURL
 		}
 	}
-	provider.APIKey = s.encryptSecret(provider.APIKey)
+	encrypted, encErr := s.encryptSecret(provider.APIKey)
+	if encErr != nil {
+		log.Printf("[tokenhub] ERROR: AddProvider failed to encrypt API key for provider %s: %v", provider.ID, encErr)
+		provider.APIKey = ""
+	} else {
+		provider.APIKey = encrypted
+	}
 	_ = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&provider).Error
 	return provider
 }
 
 func (s *GormStore) ListProviders() []Provider {
 	var items []Provider
-	_ = s.db.Order("priority asc").Find(&items).Error
+	if err := s.db.Order("priority asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListProviders failed: %v", err)
+	}
 	for i := range items {
 		items[i].APIKey = ""
 	}
@@ -1193,7 +1236,13 @@ func (s *GormStore) GetProvider(id string) (Provider, bool) {
 	if err := s.db.First(&provider, "id = ?", id).Error; err != nil {
 		return Provider{}, false
 	}
-	provider.APIKey = s.decryptSecret(provider.APIKey)
+	decrypted, err := s.decryptSecret(provider.APIKey)
+	if err != nil {
+		log.Printf("[tokenhub] ERROR: GetProvider failed to decrypt API key for provider %s: %v", id, err)
+		provider.APIKey = ""
+	} else {
+		provider.APIKey = decrypted
+	}
 	return provider, true
 }
 
@@ -1219,7 +1268,11 @@ func (s *GormStore) UpdateProvider(id string, patch Provider) (Provider, error) 
 		if firstNonEmpty(patch.Type, provider.Type) == ProviderOpenAICodex {
 			return Provider{}, NewHTTPError(409, "provider_adapter_credential_conflict", "Codex Subscription credentials must be stored on account resources")
 		}
-		provider.APIKey = s.encryptSecret(patch.APIKey)
+		encrypted, err := s.encryptSecret(patch.APIKey)
+		if err != nil {
+			return Provider{}, fmt.Errorf("encrypt API key: %w", err)
+		}
+		provider.APIKey = encrypted
 	}
 	if patch.Status != "" {
 		provider.Status = patch.Status
@@ -1335,8 +1388,14 @@ func (s *GormStore) AddProviderResource(resource ProviderResource) (ProviderReso
 		resource.CreatedAt = now
 	}
 	resource.UpdatedAt = now
-	s.prepareProviderResourceForCreate(&resource)
-	resource.APIKey = s.encryptSecret(resource.APIKey)
+	if err := s.prepareProviderResourceForCreate(&resource); err != nil {
+		return ProviderResource{}, fmt.Errorf("prepare resource for create: %w", err)
+	}
+	encrypted, encErr := s.encryptSecret(resource.APIKey)
+	if encErr != nil {
+		return ProviderResource{}, fmt.Errorf("encrypt API key: %w", encErr)
+	}
+	resource.APIKey = encrypted
 	if err := s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&resource).Error; err != nil {
 		return ProviderResource{}, err
 	}
@@ -1346,9 +1405,13 @@ func (s *GormStore) AddProviderResource(resource ProviderResource) (ProviderReso
 
 func (s *GormStore) ListProviderResources() []ProviderResource {
 	var items []ProviderResource
-	_ = s.db.Order("provider_id asc, priority asc, weight desc, created_at asc").Find(&items).Error
+	if err := s.db.Order("provider_id asc, priority asc, weight desc, created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListProviderResources failed: %v", err)
+	}
 	var observations []ProviderResourceObservation
-	_ = s.db.Find(&observations).Error
+	if err := s.db.Find(&observations).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListProviderResources observations failed: %v", err)
+	}
 	observationByResource := make(map[string]ProviderResourceObservation, len(observations))
 	for _, observation := range observations {
 		observationByResource[observation.ResourceID] = observation
@@ -1425,12 +1488,18 @@ func (s *GormStore) UpdateProviderResource(id string, patch ProviderResource) (P
 		return ProviderResource{}, err
 	}
 	resource.UpdatedAt = time.Now().UTC()
-	s.prepareProviderResourceForUpdate(&resource, patch)
+	if err := s.prepareProviderResourceForUpdate(&resource, patch); err != nil {
+		return ProviderResource{}, fmt.Errorf("prepare resource for update: %w", err)
+	}
 	if patch.Credentials != nil && strings.TrimSpace(patch.Credentials.AccessToken) != "" {
 		shouldEncryptAPIKey = true
 	}
 	if shouldEncryptAPIKey {
-		resource.APIKey = s.encryptSecret(resource.APIKey)
+		encrypted, encErr := s.encryptSecret(resource.APIKey)
+		if encErr != nil {
+			return ProviderResource{}, fmt.Errorf("encrypt API key: %w", encErr)
+		}
+		resource.APIKey = encrypted
 	}
 	if err := s.db.Save(&resource).Error; err != nil {
 		return ProviderResource{}, err
@@ -1598,11 +1667,20 @@ func (s *GormStore) BulkOperateProviderResources(action string, ids []string) (P
 			resource.FailureCount = 0
 			resource.CooldownUntil = nil
 			resource.LastCheckedAt = &now
+			// Clean up expired leases only; active leases must remain until their
+			// owners finish, otherwise MaxConcurrency can be exceeded by replacements.
+			if err := s.db.Where("scope_type = ? AND scope_id = ? AND expires_at <= ?", "provider_resource", resource.ID, now).Delete(&InFlightLease{}).Error; err != nil {
+				log.Printf("[tokenhub] WARNING: clear_error failed to clean expired leases for resource %s: %v", resource.ID, err)
+			}
 		case "reset_usage":
 			if err := s.db.Where("resource_id = ?", resource.ID).Delete(&ProviderResourceBucket{}).Error; err != nil {
 				result.Failed++
 				result.Errors = append(result.Errors, id+": "+err.Error())
 				continue
+			}
+			// Clean up expired leases only; active leases must remain until their owners finish.
+			if err := s.db.Where("scope_type = ? AND scope_id = ? AND expires_at <= ?", "provider_resource", resource.ID, now).Delete(&InFlightLease{}).Error; err != nil {
+				log.Printf("[tokenhub] WARNING: reset_usage failed to clean expired leases for resource %s: %v", resource.ID, err)
 			}
 		}
 		if err := s.db.Model(&ProviderResource{}).Where("id = ?", resource.ID).Updates(updates).Error; err != nil {
@@ -1668,8 +1746,18 @@ func (s *GormStore) ImportProviderResources(resources []ProviderResource) (Provi
 			resource.CreatedAt = now
 		}
 		resource.UpdatedAt = now
-		s.prepareProviderResourceForCreate(&resource)
-		resource.APIKey = s.encryptSecret(resource.APIKey)
+		if err := s.prepareProviderResourceForCreate(&resource); err != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, "row "+row+": prep error: "+err.Error())
+			continue
+		}
+		encrypted, encErr := s.encryptSecret(resource.APIKey)
+		if encErr != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, "row "+row+": encrypt error: "+encErr.Error())
+			continue
+		}
+		resource.APIKey = encrypted
 		if err := s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&resource).Error; err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, "row "+row+": "+err.Error())
@@ -2085,7 +2173,9 @@ func (s *GormStore) AddModel(model Model) Model {
 
 func (s *GormStore) ListModels() []Model {
 	var items []Model
-	_ = s.db.Order("name asc").Find(&items).Error
+	if err := s.db.Order("name asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListModels failed: %v", err)
+	}
 	return items
 }
 
@@ -2200,7 +2290,9 @@ func (s *GormStore) AddRoute(route ModelRoute) ModelRoute {
 
 func (s *GormStore) ListRoutes() []ModelRoute {
 	var items []ModelRoute
-	_ = s.db.Order("model_name asc, priority asc").Find(&items).Error
+	if err := s.db.Order("model_name asc, priority asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListRoutes failed: %v", err)
+	}
 	return items
 }
 
@@ -2268,8 +2360,8 @@ func (s *GormStore) SelectRoute(modelName string) (RouteSelection, error) {
 }
 
 func (s *GormStore) SelectRouteCandidates(modelName string) ([]RouteSelection, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	var routes []ModelRoute
 	if err := s.db.Where("model_name = ? AND status = ?", modelName, StatusActive).
@@ -2278,37 +2370,104 @@ func (s *GormStore) SelectRouteCandidates(modelName string) ([]RouteSelection, e
 		return nil, err
 	}
 	selections := make([]RouteSelection, 0, len(routes))
+
+	// Batch load all referenced providers
+	providerIDs := make([]string, 0, len(routes))
 	for _, route := range routes {
-		var provider Provider
-		if err := s.db.First(&provider, "id = ?", route.ProviderID).Error; err != nil {
+		providerIDs = append(providerIDs, route.ProviderID)
+	}
+	var allProviders []Provider
+	if err := s.db.Where("id IN ?", providerIDs).Find(&allProviders).Error; err != nil {
+		return nil, err
+	}
+	providerMap := make(map[string]Provider, len(allProviders))
+	for _, p := range allProviders {
+		providerMap[p.ID] = p
+	}
+
+	// Batch load all referenced ProviderResources
+	resourceIDs := make([]string, 0, len(routes))
+	for _, route := range routes {
+		if route.ProviderResourceID != "" {
+			resourceIDs = append(resourceIDs, route.ProviderResourceID)
+		}
+	}
+	var allResources []ProviderResource
+	if len(resourceIDs) > 0 {
+		if err := s.db.Where("id IN ?", resourceIDs).Find(&allResources).Error; err != nil {
+			return nil, err
+		}
+	}
+	resourceMap := make(map[string]ProviderResource, len(allResources))
+	for _, r := range allResources {
+		resourceMap[r.ID] = r
+	}
+
+	// Batch load active resources for providers referenced by unpinned routes,
+	// so the route loop does not issue one query per unpinned route.
+	resourcesByProvider := make(map[string][]ProviderResource)
+	unpinnedProviderIDs := make([]string, 0)
+	seenProvider := map[string]bool{}
+	for _, route := range routes {
+		if route.ProviderResourceID == "" && !seenProvider[route.ProviderID] {
+			unpinnedProviderIDs = append(unpinnedProviderIDs, route.ProviderID)
+			seenProvider[route.ProviderID] = true
+		}
+	}
+	if len(unpinnedProviderIDs) > 0 {
+		var unpinnedResources []ProviderResource
+		if err := s.db.Where("provider_id IN ? AND status = ? AND healthy = ?", unpinnedProviderIDs, StatusActive, true).
+			Order("priority asc, weight desc, created_at asc").
+			Find(&unpinnedResources).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range unpinnedResources {
+			resourcesByProvider[r.ProviderID] = append(resourcesByProvider[r.ProviderID], r)
+		}
+	}
+
+	for _, route := range routes {
+		provider, ok := providerMap[route.ProviderID]
+		if !ok {
 			continue
 		}
 		if provider.Status != StatusActive || !provider.Healthy {
 			continue
 		}
 		if route.ProviderResourceID != "" {
-			var resource ProviderResource
-			if err := s.db.First(&resource, "id = ? AND provider_id = ?", route.ProviderResourceID, provider.ID).Error; err != nil {
+			resource, exists := resourceMap[route.ProviderResourceID]
+			if !exists || resource.ProviderID != provider.ID {
 				continue
 			}
 			if resource.Status != StatusActive || !resource.Healthy {
 				continue
 			}
-			selections = append(selections, s.routeSelection(provider, &resource, route))
+			selection, err := s.routeSelection(provider, &resource, route)
+			if err != nil {
+				log.Printf("[tokenhub] WARNING: skipping route %s for resource %s: %v", route.ID, resource.ID, err)
+				continue
+			}
+			selections = append(selections, selection)
 			continue
 		}
 
 		var resources []ProviderResource
-		query := s.db.Where("provider_id = ? AND status = ? AND healthy = ?", provider.ID, StatusActive, true)
-		if strings.TrimSpace(route.ResourceGroup) != "" {
-			query = query.Where("\"group\" = ?", strings.TrimSpace(route.ResourceGroup))
-		}
-		if err := query.Order("priority asc, weight desc, created_at asc").
-			Find(&resources).Error; err != nil {
-			return nil, err
+		if group := strings.TrimSpace(route.ResourceGroup); group != "" {
+			for _, r := range resourcesByProvider[provider.ID] {
+				if r.Group == group {
+					resources = append(resources, r)
+				}
+			}
+		} else {
+			resources = resourcesByProvider[provider.ID]
 		}
 		if len(resources) == 0 {
-			selections = append(selections, s.routeSelection(provider, nil, route))
+			selection, err := s.routeSelection(provider, nil, route)
+			if err != nil {
+				log.Printf("[tokenhub] WARNING: skipping route %s: %v", route.ID, err)
+				continue
+			}
+			selections = append(selections, selection)
 			continue
 		}
 		for _, resource := range resources {
@@ -2317,7 +2476,12 @@ func (s *GormStore) SelectRouteCandidates(modelName string) ([]RouteSelection, e
 			if resource.Weight > 0 {
 				resourceRoute.Weight = resource.Weight
 			}
-			selections = append(selections, s.routeSelection(provider, &resource, resourceRoute))
+			selection, err := s.routeSelection(provider, &resource, resourceRoute)
+			if err != nil {
+				log.Printf("[tokenhub] WARNING: skipping route %s for resource %s: %v", resourceRoute.ID, resource.ID, err)
+				continue
+			}
+			selections = append(selections, selection)
 		}
 	}
 	if len(selections) == 0 {
@@ -2326,21 +2490,29 @@ func (s *GormStore) SelectRouteCandidates(modelName string) ([]RouteSelection, e
 	return selections, nil
 }
 
-func (s *GormStore) routeSelection(provider Provider, resource *ProviderResource, route ModelRoute) RouteSelection {
-	provider.APIKey = s.decryptSecret(provider.APIKey)
+func (s *GormStore) routeSelection(provider Provider, resource *ProviderResource, route ModelRoute) (RouteSelection, error) {
+	decrypted, err := s.decryptSecret(provider.APIKey)
+	if err != nil {
+		return RouteSelection{}, fmt.Errorf("decrypt provider API key for %s: %w", provider.ID, err)
+	}
+	provider.APIKey = decrypted
 	if resource == nil {
 		return RouteSelection{
 			Provider:      provider,
 			ProviderModel: route.ProviderModel,
 			Route:         route,
-		}
+		}, nil
 	}
 	effective := provider
 	if resource.BaseURL != "" {
 		effective.BaseURL = resource.BaseURL
 	}
 	if resource.APIKey != "" {
-		effective.APIKey = s.decryptSecret(resource.APIKey)
+		decrypted, err := s.decryptSecret(resource.APIKey)
+		if err != nil {
+			return RouteSelection{}, fmt.Errorf("decrypt resource API key for %s: %w", resource.ID, err)
+		}
+		effective.APIKey = decrypted
 	}
 	if len(resource.Headers) > 0 {
 		headers := map[string]string{}
@@ -2369,7 +2541,7 @@ func (s *GormStore) routeSelection(provider Provider, resource *ProviderResource
 		Resource:      &publicResource,
 		ProviderModel: route.ProviderModel,
 		Route:         route,
-	}
+	}, nil
 }
 
 func (s *GormStore) MarkRouteUsed(routeID string) {
@@ -2689,8 +2861,12 @@ func (s *GormStore) RecordRequestPayload(requestID string, requestBody string, r
 func (s *GormStore) UsageSummary() map[string]any {
 	var records []UsageRecord
 	var logs []RequestLog
-	_ = s.db.Find(&records).Error
-	_ = s.db.Find(&logs).Error
+	if err := s.db.Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: UsageSummary failed to load usage records: %v", err)
+	}
+	if err := s.db.Find(&logs).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: UsageSummary failed to load request logs: %v", err)
+	}
 
 	var input, cachedInput, cacheWrite, output, reasoningOutput, total int64
 	var cost float64
@@ -2742,20 +2918,26 @@ func isPlaygroundRequestLog(log RequestLog) bool {
 
 func (s *GormStore) ListUsageRecords() []UsageRecord {
 	var records []UsageRecord
-	_ = s.db.Find(&records).Error
+	if err := s.db.Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListUsageRecords failed: %v", err)
+	}
 	return records
 }
 
 func (s *GormStore) UsageBreakdown() map[string]any {
 	var records []UsageRecord
-	_ = s.db.Find(&records).Error
+	if err := s.db.Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: UsageBreakdown failed: %v", err)
+	}
 	return s.usageBreakdownFromRecords(records)
 }
 
 func (s *GormStore) UsageBreakdownForPeriod(period string) map[string]any {
 	period = normalizeBillingPeriod(period, time.Now().UTC())
 	var records []UsageRecord
-	_ = s.db.Where("created_at >= ? AND created_at < ?", periodStart(period), periodEnd(period)).Find(&records).Error
+	if err := s.db.Where("created_at >= ? AND created_at < ?", periodStart(period), periodEnd(period)).Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: UsageBreakdownForPeriod failed: %v", err)
+	}
 	return s.usageBreakdownFromRecords(records)
 }
 
@@ -2801,7 +2983,9 @@ func (s *GormStore) UsageTimeseries(days int) []map[string]any {
 		})
 	}
 	var records []UsageRecord
-	_ = s.db.Where("created_at >= ?", now.AddDate(0, 0, -days+1)).Find(&records).Error
+	if err := s.db.Where("created_at >= ?", now.AddDate(0, 0, -days+1)).Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: UsageTimeseries failed: %v", err)
+	}
 	for _, record := range records {
 		day := record.CreatedAt.UTC().Format("2006-01-02")
 		idx, ok := indexByDay[day]
@@ -2947,7 +3131,9 @@ func (s *GormStore) GenerateBillingPeriod(period string) (map[string]any, error)
 
 func (s *GormStore) ListRequestLogs() []RequestLog {
 	var items []RequestLog
-	_ = s.db.Order("created_at desc").Find(&items).Error
+	if err := s.db.Order("created_at desc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListRequestLogs failed: %v", err)
+	}
 	return items
 }
 
@@ -3000,21 +3186,25 @@ func (s *GormStore) SaveProviderResourceQuota(resourceID string, adapterType str
 }
 
 func (s *GormStore) GetRequestDetail(requestID string) (map[string]any, error) {
-	var log RequestLog
-	if err := s.db.First(&log, "request_id = ?", requestID).Error; err != nil {
+	var requestLog RequestLog
+	if err := s.db.First(&requestLog, "request_id = ?", requestID).Error; err != nil {
 		return nil, notFound(err, "request_not_found", "Request not found")
 	}
 	var usage []UsageRecord
-	_ = s.db.Where("request_id = ?", requestID).Find(&usage).Error
+	if err := s.db.Where("request_id = ?", requestID).Find(&usage).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: GetRequestDetail failed to load usage for request %s: %v", requestID, err)
+	}
 	var attempts []RouteAttemptLog
-	_ = s.db.Where("request_id = ?", requestID).Order("attempt_index asc").Find(&attempts).Error
+	if err := s.db.Where("request_id = ?", requestID).Order("attempt_index asc").Find(&attempts).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: GetRequestDetail failed to load attempts for request %s: %v", requestID, err)
+	}
 	var payload RequestPayloadLog
 	var payloadValue any
 	if err := s.db.First(&payload, "request_id = ?", requestID).Error; err == nil {
 		payloadValue = payload
 	}
 	return map[string]any{
-		"log":      log,
+		"log":      requestLog,
 		"usage":    usage,
 		"attempts": attempts,
 		"payload":  payloadValue,
@@ -3023,7 +3213,9 @@ func (s *GormStore) GetRequestDetail(requestID string) (map[string]any, error) {
 
 func (s *GormStore) ListAlerts() []AlertEvent {
 	var items []AlertEvent
-	_ = s.db.Order("created_at desc").Find(&items).Error
+	if err := s.db.Order("created_at desc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListAlerts failed: %v", err)
+	}
 	return items
 }
 
@@ -3037,7 +3229,9 @@ func (s *GormStore) GetAlert(id string) (AlertEvent, error) {
 
 func (s *GormStore) ListAlertDeliveries() []AlertDelivery {
 	var items []AlertDelivery
-	_ = s.db.Order("created_at desc").Limit(500).Find(&items).Error
+	if err := s.db.Order("created_at desc").Limit(500).Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListAlertDeliveries failed: %v", err)
+	}
 	return items
 }
 
@@ -3057,7 +3251,9 @@ func (s *GormStore) RecordAlertDelivery(delivery AlertDelivery) AlertDelivery {
 
 func (s *GormStore) ListAuditEvents() []AuditEvent {
 	var items []AuditEvent
-	_ = s.db.Order("created_at desc").Limit(500).Find(&items).Error
+	if err := s.db.Order("created_at desc").Limit(500).Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListAuditEvents failed: %v", err)
+	}
 	return items
 }
 
@@ -3099,7 +3295,9 @@ func (s *GormStore) CreateResource(kind string, resource AdminResource) AdminRes
 
 func (s *GormStore) ListResources(kind string) []AdminResource {
 	var items []AdminResource
-	_ = s.db.Where("kind = ?", kind).Order("created_at asc").Find(&items).Error
+	if err := s.db.Where("kind = ?", kind).Order("created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListResources failed: %v", err)
+	}
 	return items
 }
 
@@ -3273,7 +3471,9 @@ func (s *GormStore) CreateApprovalRequest(request ApprovalRequest) ApprovalReque
 
 func (s *GormStore) ListApprovalRequests() []ApprovalRequest {
 	var items []ApprovalRequest
-	_ = s.db.Order("created_at desc").Limit(500).Find(&items).Error
+	if err := s.db.Order("created_at desc").Limit(500).Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListApprovalRequests failed: %v", err)
+	}
 	return items
 }
 
@@ -3315,7 +3515,9 @@ func (s *GormStore) CreateAdminUser(user AdminUser, password string) (AdminUser,
 
 func (s *GormStore) ListAdminUsers() []AdminUser {
 	var items []AdminUser
-	_ = s.db.Order("created_at asc").Find(&items).Error
+	if err := s.db.Order("created_at asc").Find(&items).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListAdminUsers failed: %v", err)
+	}
 	for i := range items {
 		items[i] = publicAdminUser(items[i])
 	}
@@ -3450,8 +3652,12 @@ func (s *GormStore) ResetAdminUserPassword(token string, password string) (Admin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if strings.TrimSpace(token) == "" || strings.TrimSpace(password) == "" {
+	password = strings.TrimSpace(password)
+	if strings.TrimSpace(token) == "" || password == "" {
 		return AdminUser{}, NewHTTPError(400, "invalid_reset_request", "token and password are required")
+	}
+	if len(password) < 8 {
+		return AdminUser{}, NewHTTPError(400, "weak_password", "Password must be at least 8 characters")
 	}
 	var item AdminPasswordResetToken
 	if err := s.db.First(&item, "token_hash = ?", HashSecret(token)).Error; err != nil {
@@ -3657,7 +3863,9 @@ func (s *GormStore) ListSQLiteBackups() []SQLiteBackupRecord {
 	defer s.mu.Unlock()
 
 	var records []SQLiteBackupRecord
-	_ = s.db.Order("created_at desc").Find(&records).Error
+	if err := s.db.Order("created_at desc").Find(&records).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: ListSQLiteBackups failed: %v", err)
+	}
 	return records
 }
 
@@ -3963,7 +4171,9 @@ func raiseQuotaAlerts(tx *gorm.DB, key APIKey, dayCounter, monthCounter *QuotaCo
 
 func quotaPolicyLimits(tx *gorm.DB, project Project, key APIKey) QuotaLimits {
 	var resources []AdminResource
-	_ = tx.Where("kind = ? AND status = ?", "quota-policies", StatusActive).Find(&resources).Error
+	if err := tx.Where("kind = ? AND status = ?", "quota-policies", StatusActive).Find(&resources).Error; err != nil {
+		log.Printf("[tokenhub] ERROR: quotaPolicyLimits failed: %v", err)
+	}
 	var limits QuotaLimits
 	for _, resource := range resources {
 		scope := strings.ToLower(strings.TrimSpace(stringField(resource.Fields, "scope")))
@@ -4546,52 +4756,54 @@ func writeConflict(err error, code, message string) error {
 	return err
 }
 
-func (s *GormStore) encryptSecret(secret string) string {
+func (s *GormStore) encryptSecret(secret string) (string, error) {
 	if strings.TrimSpace(secret) == "" || strings.HasPrefix(secret, "enc:v1:") {
-		return secret
+		return secret, nil
 	}
-	block, err := aes.NewCipher(secretKeyBytes(s.secretKey))
+	key := secretKeyBytes(s.secretKey)
+	block, err := aes.NewCipher(key)
 	if err != nil {
-		return secret
+		return "", fmt.Errorf("encrypt: init AES cipher: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return secret
+		return "", fmt.Errorf("encrypt: init GCM: %w", err)
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return secret
+		return "", fmt.Errorf("encrypt: generate nonce: %w", err)
 	}
 	ciphertext := gcm.Seal(nil, nonce, []byte(secret), nil)
-	return "enc:v1:" + base64.RawURLEncoding.EncodeToString(append(nonce, ciphertext...))
+	return "enc:v1:" + base64.RawURLEncoding.EncodeToString(append(nonce, ciphertext...)), nil
 }
 
-func (s *GormStore) decryptSecret(secret string) string {
+func (s *GormStore) decryptSecret(secret string) (string, error) {
 	if !strings.HasPrefix(secret, "enc:v1:") {
-		return secret
+		return secret, nil
 	}
 	data, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(secret, "enc:v1:"))
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("decrypt: decode base64: %w", err)
 	}
-	block, err := aes.NewCipher(secretKeyBytes(s.secretKey))
+	key := secretKeyBytes(s.secretKey)
+	block, err := aes.NewCipher(key)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("decrypt: init AES cipher: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("decrypt: init GCM: %w", err)
 	}
 	if len(data) < gcm.NonceSize() {
-		return ""
+		return "", fmt.Errorf("decrypt: ciphertext too short (%d bytes)", len(data))
 	}
 	nonce := data[:gcm.NonceSize()]
 	ciphertext := data[gcm.NonceSize():]
 	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("decrypt: AEAD open: %w", err)
 	}
-	return string(plaintext)
+	return string(plaintext), nil
 }
 
 func secretKeyBytes(secret string) []byte {
