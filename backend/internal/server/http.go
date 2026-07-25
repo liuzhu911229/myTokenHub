@@ -382,11 +382,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		preparedRoute, err := s.prepareRouteForUpstream(leaseCtx, route)
 		if err != nil {
-			if leaseErr := coordinationLeaseError(leaseCtx); leaseErr != nil {
-				if err == nil {
-					err = leaseErr
-				}
-			}
 			finishProviderResourceAttempt(s.store, resourceID, leaseID, err, Usage{})
 			httpErr := AsHTTPError(err)
 			s.store.FinishCall(routed.Call, route, Usage{}, httpErr.Status, httpErr.Code, s.clientIP(r), r.UserAgent())
@@ -397,11 +392,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		route = preparedRoute
 		adapter, err := s.adapterForRoute(route)
 		if err != nil {
-			if leaseErr := coordinationLeaseError(leaseCtx); leaseErr != nil {
-				if err == nil {
-					err = leaseErr
-				}
-			}
 			finishProviderResourceAttempt(s.store, resourceID, leaseID, err, Usage{})
 			httpErr := AsHTTPError(err)
 			s.store.FinishCall(routed.Call, route, Usage{}, httpErr.Status, httpErr.Code, s.clientIP(r), r.UserAgent())
